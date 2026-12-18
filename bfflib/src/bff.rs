@@ -234,7 +234,7 @@ pub(crate) fn read_aligned_string<R: ?Sized + Read>(reader: &mut R) -> Result<St
 
 /// Get the first segment of a string until a newline, tab, or vertical tab.
 fn first_segment(text: &str) -> String {
-    if let Some(index) = text.find(|c| matches!(c, '\n' | '\t' | '\x0B' | '\x7F')) {
+    if let Some(index) = text.find(['\n', '\t', '\x0B', '\x7F']) {
         text[..index].to_string()
     } else {
         text.to_string()

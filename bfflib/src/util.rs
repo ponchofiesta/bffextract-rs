@@ -13,7 +13,7 @@ pub(crate) fn create_dir_all<P: AsRef<Path>>(path: P) -> Result<()> {
             fs::remove_file(&path)?;
         }
     }
-    Ok(fs::create_dir_all(&path)?)
+    fs::create_dir_all(&path)
 }
 
 /// Create the parent directory of the given path and all of its parent directories if needed.

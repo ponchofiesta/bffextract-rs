@@ -244,10 +244,7 @@ fn read_records<R: Read + Seek>(reader: &mut R, mode: RecordScanMode) -> Result<
 }
 
 /// Find a [Record] by its filename
-fn record_by_filename<'a, P: AsRef<Path>>(
-    records: &'a [Record],
-    filename: P,
-) -> Option<&'a Record> {
+fn record_by_filename<P: AsRef<Path>>(records: &[Record], filename: P) -> Option<&Record> {
     records
         .iter()
         .find(|record| record.filename() == filename.as_ref())
@@ -406,14 +403,14 @@ impl<R: Read + Seek> Archive<R> {
     }
 
     /// Extract the whole archive to a target directory and filter the files by a callback function.
-    pub fn extract<'a, P: AsRef<Path>>(&'a mut self, destination: P) -> Result<()> {
+    pub fn extract<P: AsRef<Path>>(&mut self, destination: P) -> Result<()> {
         self.extract_when(destination, |_| true)
     }
 
     /// Extract the whole archive to a target directory and filter the files by a callback function.
     ///
     /// `when` is a callback function returning `true` to extract the record or `false` to skip the record.
-    pub fn extract_when<'a, P, C>(&'a mut self, destination: P, when: C) -> Result<()>
+    pub fn extract_when<P, C>(&mut self, destination: P, when: C) -> Result<()>
     where
         P: AsRef<Path>,
         C: Fn(&Record) -> bool,
@@ -424,8 +421,8 @@ impl<R: Read + Seek> Archive<R> {
     /// Extract the whole archive to a target directory and filter the files by a callback function and set file modes to be extracted.
     ///
     /// `when` is a callback function returning `true` to extract the record or `false` to skip the record.
-    pub fn extract_when_with_attr<'a, P, C>(
-        &'a mut self,
+    pub fn extract_when_with_attr<P, C>(
+        &mut self,
         destination: P,
         attributes: u8,
         when: C,
@@ -446,8 +443,8 @@ impl<R: Read + Seek> Archive<R> {
     }
 
     /// Extract the whole archive in best-effort mode and return a report.
-    pub fn extract_when_best_effort_with_attr<'a, P, C>(
-        &'a mut self,
+    pub fn extract_when_best_effort_with_attr<P, C>(
+        &mut self,
         destination: P,
         attributes: u8,
         when: C,
@@ -663,10 +660,10 @@ fn attach_nfs4_acl_texts<R: BufRead + Seek>(reader: &mut R, records: &mut [Recor
             continue;
         }
 
-        if let Some(target_index) = pending_nfs4.pop() {
-            if let Some(acl) = records[target_index].acl.as_mut() {
-                acl.attach_nfs4_text(text);
-            }
+        if let Some(target_index) = pending_nfs4.pop()
+            && let Some(acl) = records[target_index].acl.as_mut()
+        {
+            acl.attach_nfs4_text(text);
         }
     }
 
@@ -1024,7 +1021,7 @@ mod tests {
         let result = validated_extraction_path(temp_dir.path(), Path::new("../escape.txt"));
 
         assert!(
-            matches!(result, Err(Error::InvalidExtractionPath(path)) if path == PathBuf::from("../escape.txt"))
+            matches!(result, Err(Error::InvalidExtractionPath(path)) if path == Path::new("../escape.txt"))
         );
     }
 
@@ -1054,7 +1051,7 @@ mod tests {
         );
 
         assert!(
-            matches!(result, Err(Error::InvalidExtractionPath(path)) if path == PathBuf::from("../escape.txt"))
+            matches!(result, Err(Error::InvalidExtractionPath(path)) if path == Path::new("../escape.txt"))
         );
         assert!(!outside_path.exists());
     }
@@ -1078,7 +1075,7 @@ mod tests {
         assert!(report
             .skipped_entries
             .iter()
-            .any(|entry| entry.record == PathBuf::from("../escape.txt")
+            .any(|entry| entry.record == Path::new("../escape.txt")
                 && matches!(entry.error, Error::InvalidExtractionPath(ref path) if path == &PathBuf::from("../escape.txt"))));
     }
 
@@ -1216,8 +1213,8 @@ mod tests {
         let archive = Archive::scan(file).unwrap();
         let records = archive.records();
 
-        assert_eq!(records[1].acl().unwrap().as_aixc().is_some(), true);
-        assert_eq!(records[3].acl().unwrap().as_nfs4().is_some(), true);
+        assert!(records[1].acl().unwrap().as_aixc().is_some());
+        assert!(records[3].acl().unwrap().as_nfs4().is_some());
     }
 
     #[test]
@@ -1239,7 +1236,7 @@ mod tests {
         let archive = Archive::new(file).unwrap();
         let acl = archive.records()[0].acl().unwrap();
 
-        assert_eq!(acl.as_aixc().is_some(), true);
+        assert!(acl.as_aixc().is_some());
     }
 
     #[test]

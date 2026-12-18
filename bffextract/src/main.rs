@@ -33,13 +33,13 @@ fn parse_attributes(value: &str) -> StdResult<u8, String> {
                 'p' => Ok(acc | attribute::ATTRIBUTE_PERMISSIONS),
                 'o' => Ok(acc | attribute::ATTRIBUTE_OWNERS),
                 't' => Ok(acc | attribute::ATTRIBUTE_TIMESTAMPS),
-                _ => return Err(format!("Invalid attribute '{ch}'.")),
+                _ => Err(format!("Invalid attribute '{ch}'.")),
             }
             #[cfg(windows)]
             match ch {
                 'n' => Ok(acc | attribute::ATTRIBUTE_NONE),
                 't' => Ok(acc | attribute::ATTRIBUTE_TIMESTAMPS),
-                _ => return Err(format!("Invalid attribute '{ch}'.")),
+                _ => Err(format!("Invalid attribute '{ch}'.")),
             }
         })
 }
@@ -295,12 +295,12 @@ fn main() -> Result<()> {
     let mut archive = Archive::scan(reader)?;
 
     if args.list {
-        print_content(&mut archive, &args.file_list, args.numeric);
+        print_content(&archive, &args.file_list, args.numeric);
         if args.acl {
-            print_acls(&mut archive, &args.file_list, args.numeric);
+            print_acls(&archive, &args.file_list, args.numeric);
         }
     } else if args.acl {
-        print_acls(&mut archive, &args.file_list, args.numeric);
+        print_acls(&archive, &args.file_list, args.numeric);
     } else {
         extract_records(
             &mut archive,
