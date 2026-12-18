@@ -1,13 +1,15 @@
 use std::{
-    fs::File,
+    fs::{File, FileTimes, OpenOptions},
     io::{self, copy, BufWriter, Read, Seek, SeekFrom, Take},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use file_mode::FileType;
 #[cfg(unix)]
 use file_mode::ModePath;
-use filetime::{set_file_times, FileTime};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::fs::chown;
 #[cfg(unix)]
@@ -225,11 +227,10 @@ pub(crate) fn set_file_attributes<P: AsRef<Path>>(
     attributes: u8,
 ) -> io::Result<()> {
     if attributes & attribute::ATTRIBUTE_TIMESTAMPS > 0 {
-        set_file_times(
-            &path,
-            FileTime::from_unix_time(record.adate().and_utc().timestamp(), 0),
-            FileTime::from_unix_time(record.mdate().and_utc().timestamp(), 0),
-        )?;
+        let times = FileTimes::new()
+            .set_accessed(SystemTime::from(record.adate().and_utc()))
+            .set_modified(SystemTime::from(record.mdate().and_utc()));
+        open_for_set_times(path.as_ref())?.set_times(times)?;
     }
 
     #[cfg(unix)]
@@ -245,4 +246,21 @@ pub(crate) fn set_file_attributes<P: AsRef<Path>>(
     }
 
     Ok(())
+}
+
+/// Open a file, directory or symlink target with enough access to update its timestamps.
+fn open_for_set_times(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    {
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        // Required to open directories.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options.open(path)
 }

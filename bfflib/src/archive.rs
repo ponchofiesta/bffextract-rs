@@ -611,7 +611,7 @@ mod tests {
     use crate::extract::{ArchiveSource, extract_file, set_file_attributes};
 
     use super::*;
-    use filetime::FileTime;
+    use std::time::{Duration, UNIX_EPOCH};
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     use std::{fs, fs::File, io::Result};
@@ -777,10 +777,9 @@ mod tests {
 
         // Verify the timestamps
         let metadata = fs::metadata(&file_path).unwrap();
-        let mtime = FileTime::from_last_modification_time(&metadata);
-        let atime = FileTime::from_last_access_time(&metadata);
-        assert_eq!(mtime.unix_seconds(), 1_600_000_000);
-        assert_eq!(atime.unix_seconds(), 1_600_000_000);
+        let expected = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        assert_eq!(metadata.modified().unwrap(), expected);
+        assert_eq!(metadata.accessed().unwrap(), expected);
     }
 
     #[cfg(unix)]
@@ -816,10 +815,9 @@ mod tests {
 
         // Verify the timestamps
         let metadata = fs::metadata(&file_path).unwrap();
-        let mtime = FileTime::from_last_modification_time(&metadata);
-        let atime = FileTime::from_last_access_time(&metadata);
-        assert_eq!(mtime.unix_seconds(), 1_600_000_000);
-        assert_eq!(atime.unix_seconds(), 1_600_000_000);
+        let expected = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        assert_eq!(metadata.modified().unwrap(), expected);
+        assert_eq!(metadata.accessed().unwrap(), expected);
 
         // Verify the permissions
         assert_eq!(metadata.mode() & 0o777, 0o644);
