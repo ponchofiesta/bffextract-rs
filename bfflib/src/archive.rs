@@ -7,7 +7,6 @@ use std::{
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use file_mode::Mode;
-use normalize_path::NormalizePath;
 
 use crate::{Error, Result};
 use crate::{
@@ -18,12 +17,9 @@ use crate::{
     attribute,
     bff::{
         FILE_MAGIC, FileHeader, HEADER_MAGICS, RecordHeader, compute_file_header_checksum,
-        read_aligned_string,
+        read_aligned_path,
     },
-    extract::{
-        ArchiveSource, ExtractionDisposition, extract_record_best_effort_with_attr,
-        extract_record_with_attr,
-    },
+    extract::{ArchiveSource, ExtractionDisposition, Extractor, extract_record_to, is_directory},
 };
 
 pub use crate::acl::{
@@ -78,6 +74,8 @@ struct RecordScanner<'a, R> {
     mode: RecordScanMode,
     pos: u64,
     end: u64,
+    /// Best-effort scanning met record data beyond the end of the archive.
+    data_truncated: bool,
 }
 
 impl<'a, R: Read + Seek> RecordScanner<'a, R> {
@@ -91,6 +89,7 @@ impl<'a, R: Read + Seek> RecordScanner<'a, R> {
             mode,
             pos,
             end,
+            data_truncated: false,
         })
     }
 
@@ -153,12 +152,12 @@ impl<'a, R: Read + Seek> RecordScanner<'a, R> {
     }
 
     fn read_record_body(&mut self, record_header: RecordHeader) -> Result<Option<Record>> {
-        let filename = read_aligned_string(self)?;
+        let filename = read_aligned_path(self)?;
 
         // Record is a symlink and we need to read the symlink target too
         let mut symlink = None;
         if record_header.mode & 0xF000 == 0xA000 {
-            symlink = Some(read_aligned_string(self)?);
+            symlink = Some(read_aligned_path(self)?);
         }
 
         let mut trailer_bytes = [0u8; std::mem::size_of::<RecordAcl>()];
@@ -193,8 +192,12 @@ impl<'a, R: Read + Seek> RecordScanner<'a, R> {
 
         let position = self.pos;
         let data_size = record_header.data_size();
-        if matches!(self.mode, RecordScanMode::Strict) && position + data_size > self.end {
-            return Err(Error::TruncatedArchive);
+        // The offset record ending an archive can announce data beyond its end.
+        if position + data_size > self.end && !is_offset_record(&record_header) {
+            match self.mode {
+                RecordScanMode::Strict => return Err(Error::TruncatedArchive),
+                RecordScanMode::BestEffort => self.data_truncated = true,
+            }
         }
         self.skip(data_size.next_multiple_of(8))?;
 
@@ -206,8 +209,8 @@ impl<'a, R: Read + Seek> RecordScanner<'a, R> {
             record_header,
             record_trailer,
             acl_payload,
-            PathBuf::from(filename),
-            symlink.map(PathBuf::from),
+            filename,
+            symlink,
             position,
         )))
     }
@@ -221,26 +224,37 @@ impl<R: Read> Read for RecordScanner<'_, R> {
     }
 }
 
-/// Read all [Record]s from the current position of the reader.
-fn read_records<R: Read + Seek>(reader: &mut R, mode: RecordScanMode) -> Result<Vec<Record>> {
+/// Read all [Record]s from the current position of the reader. Also returns whether best-effort scanning skipped
+/// damaged or truncated data.
+fn read_records<R: Read + Seek>(
+    reader: &mut R,
+    mode: RecordScanMode,
+) -> Result<(Vec<Record>, bool)> {
     let mut scanner = RecordScanner::new(reader, mode)?;
     let mut records = vec![];
+    let mut damaged = false;
     loop {
         let record_start = scanner.pos;
         match scanner.next_record() {
             Ok(Some(record)) => records.push(record),
             Ok(None) => break,
             Err(e) => match (mode, e) {
-                (RecordScanMode::BestEffort, Error::TruncatedArchive) => break,
+                (RecordScanMode::BestEffort, Error::TruncatedArchive) => {
+                    damaged = true;
+                    break;
+                }
                 (
                     RecordScanMode::BestEffort,
                     Error::InvalidRecord | Error::InvalidRecordMagic(_),
-                ) => scanner.resync(record_start)?,
+                ) => {
+                    damaged = true;
+                    scanner.resync(record_start)?;
+                }
                 (_, e) => return Err(e),
             },
         }
     }
-    Ok(records)
+    Ok((records, damaged || scanner.data_truncated))
 }
 
 /// Find a [Record] by its filename
@@ -256,26 +270,25 @@ fn record_index_by_filename<P: AsRef<Path>>(records: &[Record], filename: P) -> 
         .position(|record| record.filename() == filename.as_ref())
 }
 
-fn validated_extraction_path<P: AsRef<Path>, Q: AsRef<Path>>(
-    destination_root: P,
-    record_path: Q,
-) -> Result<PathBuf> {
-    let destination_root = destination_root.as_ref();
-    let mut validated = PathBuf::from(destination_root);
-
-    for component in record_path.as_ref().components() {
+/// Returns the path of a record relative to the extraction root. Paths that could leave the root are rejected.
+fn validated_relative_path(record_path: &Path) -> Result<PathBuf> {
+    let mut relative = PathBuf::new();
+    for component in record_path.components() {
         match component {
             Component::CurDir => {}
-            Component::Normal(segment) => validated.push(segment),
+            Component::Normal(segment) => relative.push(segment),
             Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
-                return Err(Error::InvalidExtractionPath(
-                    record_path.as_ref().to_path_buf(),
-                ));
+                return Err(Error::InvalidExtractionPath(record_path.to_path_buf()));
             }
         }
     }
+    Ok(relative)
+}
 
-    Ok(validated)
+/// Sort extracted directories so that their attributes are restored deepest first. Restoring the attributes of
+/// a parent, e.g. a read-only mode, then cannot prevent restoring those of its children.
+fn sort_deepest_first(directories: &mut [(PathBuf, &Record)]) {
+    directories.sort_by_cached_key(|(path, _)| std::cmp::Reverse(path.components().count()));
 }
 
 /// A BFF archive
@@ -286,6 +299,7 @@ pub struct Archive<R> {
     header: FileHeader,
     records_start_pos: u64,
     records: Vec<Record>,
+    damaged: bool,
 }
 
 impl<R: Read + Seek> Archive<R> {
@@ -308,13 +322,14 @@ impl<R: Read + Seek> Archive<R> {
         let mut reader = BufReader::new(reader);
         let header = read_file_header(&mut reader)?;
         let records_start_pos = reader.stream_position()?;
-        let mut records = read_records(&mut reader, mode)?;
+        let (mut records, damaged) = read_records(&mut reader, mode)?;
         attach_nfs4_acl_texts(&mut reader, &mut records)?;
         let archive = Self {
             source: ArchiveSource::new(reader),
             header,
             records_start_pos,
             records,
+            damaged,
         };
         Ok(archive)
     }
@@ -332,6 +347,12 @@ impl<R: Read + Seek> Archive<R> {
     /// Returns the position of the first record in the BFF file
     pub fn records_start_pos(&self) -> u64 {
         self.records_start_pos
+    }
+
+    /// Returns `true` if best-effort scanning skipped damaged data or the archive ends inside a record. Records
+    /// may be missing or have truncated data then.
+    pub fn is_damaged(&self) -> bool {
+        self.damaged
     }
 
     /// Finds a [Record] by its filename. Return [None] if the filename wasn't found.
@@ -384,7 +405,7 @@ impl<R: Read + Seek> Archive<R> {
             .record_index_by_filename(&filename)
             .ok_or(Error::FileNotFound)?;
         let (source, records) = (&mut self.source, &self.records);
-        extract_record_with_attr(source, &records[index], destination, attributes)
+        extract_record_to(source, &records[index], destination.as_ref(), attributes)
     }
 
     /// Extract a single file of the archive.
@@ -399,7 +420,7 @@ impl<R: Read + Seek> Archive<R> {
         destination: D,
         attributes: u8,
     ) -> Result<()> {
-        extract_record_with_attr(&mut self.source, record, destination, attributes)
+        extract_record_to(&mut self.source, record, destination.as_ref(), attributes)
     }
 
     /// Extract the whole archive to a target directory and filter the files by a callback function.
@@ -421,6 +442,9 @@ impl<R: Read + Seek> Archive<R> {
     /// Extract the whole archive to a target directory and filter the files by a callback function and set file modes to be extracted.
     ///
     /// `when` is a callback function returning `true` to extract the record or `false` to skip the record.
+    ///
+    /// Records whose path leaves `destination` or passes through a symbolic link are rejected. Directory attributes
+    /// are restored after all records are extracted; `destination` itself keeps its attributes.
     pub fn extract_when_with_attr<P, C>(
         &mut self,
         destination: P,
@@ -431,18 +455,28 @@ impl<R: Read + Seek> Archive<R> {
         P: AsRef<Path>,
         C: Fn(&Record) -> bool,
     {
+        let root = destination.as_ref();
         let source = &mut self.source;
-        for record in self.records.iter() {
-            if when(record) {
-                let target_path =
-                    validated_extraction_path(destination.as_ref(), record.filename())?.normalize();
-                extract_record_with_attr(source, record, &target_path, attributes)?;
+        let mut extractor = Extractor::new(root, attributes);
+        let mut directories = Vec::new();
+        for record in self.records.iter().filter(|record| when(record)) {
+            let relative = validated_relative_path(record.filename())?;
+            let target = root.join(&relative);
+            extractor.extract(source, record, &target)?;
+            if is_directory(record) && !relative.as_os_str().is_empty() {
+                directories.push((target, record));
             }
+        }
+        sort_deepest_first(&mut directories);
+        for (target, record) in &directories {
+            extractor.restore_directory_attributes(target, record)?;
         }
         Ok(())
     }
 
     /// Extract the whole archive in best-effort mode and return a report.
+    ///
+    /// Paths are handled like in [Self::extract_when_with_attr].
     pub fn extract_when_best_effort_with_attr<P, C>(
         &mut self,
         destination: P,
@@ -453,27 +487,31 @@ impl<R: Read + Seek> Archive<R> {
         P: AsRef<Path>,
         C: Fn(&Record) -> bool,
     {
+        let root = destination.as_ref();
         let source = &mut self.source;
+        let mut extractor = Extractor::new(root, attributes);
+        let mut directories = Vec::new();
         let mut report = ExtractionReport::default();
 
-        for record in self.records.iter() {
-            if !when(record) {
-                continue;
-            }
-
-            let target_path =
-                match validated_extraction_path(destination.as_ref(), record.filename()) {
-                    Ok(path) => path.normalize(),
-                    Err(error) => {
-                        report.skipped_entries.push(SkippedEntry {
-                            record: record.filename().to_path_buf(),
-                            destination: destination.as_ref().to_path_buf(),
-                            error,
-                        });
-                        continue;
-                    }
-                };
-            match extract_record_best_effort_with_attr(source, record, &target_path, attributes) {
+        for record in self.records.iter().filter(|record| when(record)) {
+            let relative = match validated_relative_path(record.filename()) {
+                Ok(relative) => relative,
+                Err(error) => {
+                    report.skipped_entries.push(SkippedEntry {
+                        record: record.filename().to_path_buf(),
+                        destination: root.to_path_buf(),
+                        error,
+                    });
+                    continue;
+                }
+            };
+            let target_path = root.join(&relative);
+            match extractor.extract_best_effort(source, record, &target_path) {
+                ExtractionDisposition::Extracted
+                    if is_directory(record) && !relative.as_os_str().is_empty() =>
+                {
+                    directories.push((target_path, record));
+                }
                 ExtractionDisposition::Extracted => {
                     report.extracted_entries.push(ExtractedEntry {
                         record: record.filename().to_path_buf(),
@@ -498,6 +536,21 @@ impl<R: Read + Seek> Archive<R> {
                         error,
                     });
                 }
+            }
+        }
+
+        sort_deepest_first(&mut directories);
+        for (target_path, record) in directories {
+            match extractor.restore_directory_attributes(&target_path, record) {
+                Ok(()) => report.extracted_entries.push(ExtractedEntry {
+                    record: record.filename().to_path_buf(),
+                    destination: target_path,
+                }),
+                Err(error) => report.skipped_entries.push(SkippedEntry {
+                    record: record.filename().to_path_buf(),
+                    destination: target_path,
+                    error: error.into(),
+                }),
             }
         }
 
@@ -673,7 +726,7 @@ fn attach_nfs4_acl_texts<R: BufRead + Seek>(reader: &mut R, records: &mut [Recor
 #[cfg(test)]
 mod tests {
     use crate::bff;
-    use crate::extract::{ArchiveSource, extract_file, set_file_attributes};
+    use crate::extract::{ArchiveSource, extract_file, restore_attributes};
 
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
@@ -761,7 +814,7 @@ mod tests {
         let mut file = open_bff_file("test.bff").unwrap();
         file.seek(SeekFrom::Start(72)).unwrap();
 
-        let result = read_records(&mut file, RecordScanMode::BestEffort);
+        let result = read_records(&mut file, RecordScanMode::BestEffort).map(|(records, _)| records);
 
         assert!(result.is_ok());
         let records = result.unwrap();
@@ -774,7 +827,7 @@ mod tests {
         let mut file = open_bff_file("test.bff").unwrap();
         file.seek(SeekFrom::Start(72)).unwrap();
 
-        let records = read_records(&mut file, RecordScanMode::BestEffort).unwrap();
+        let (records, _) = read_records(&mut file, RecordScanMode::BestEffort).unwrap();
 
         let filename = Path::new("backup/file.txt");
         let record = record_by_filename(&records, filename);
@@ -792,7 +845,7 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let dest_path = temp_dir.path().join("extracted_file.txt");
 
-        let records = read_records(&mut file, RecordScanMode::BestEffort).unwrap();
+        let (records, _) = read_records(&mut file, RecordScanMode::BestEffort).unwrap();
 
         let mut source = ArchiveSource::new(&mut file);
         let mut reader = source.open(&records[1]).unwrap().unwrap();
@@ -808,7 +861,7 @@ mod tests {
         let mut file = BufReader::new(open_bff_file("test.bff").unwrap());
         file.seek(SeekFrom::Start(72)).unwrap();
 
-        let records = read_records(&mut file, RecordScanMode::BestEffort).unwrap();
+        let (records, _) = read_records(&mut file, RecordScanMode::BestEffort).unwrap();
 
         let mut source = ArchiveSource::new(&mut file);
         let result = source.open(&records[0]);
@@ -842,6 +895,7 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 3);
         assert!(names.contains(&PathBuf::from("backup/file.txt")));
+        assert!(scanned.is_damaged());
     }
 
     #[test]
@@ -864,9 +918,25 @@ mod tests {
         );
 
         assert!(matches!(strict, Err(Error::TruncatedArchive)));
+        assert!(scanned.is_damaged());
         assert!(
             matches!(result, Err(Error::TruncatedData { missing }) if missing == record.size() as u64 - 2)
         );
+        assert!(!temp_dir.path().join("out.txt").exists());
+    }
+
+    #[test]
+    fn test_scan_reports_archive_ending_inside_record_header() {
+        let bytes = build_archive(&[("a", 0o100644, b"a"), ("b", 0o100644, b"b")]);
+        // Cut the archive inside the header of the second record. The first record takes 120 bytes.
+        let truncated = bytes[..72 + 120 + 30].to_vec();
+
+        let intact = Archive::scan(std::io::Cursor::new(bytes)).unwrap();
+        let scanned = Archive::scan(std::io::Cursor::new(truncated)).unwrap();
+
+        assert!(!intact.is_damaged());
+        assert_eq!(scanned.records().len(), 1);
+        assert!(scanned.is_damaged());
     }
 
     #[test]
@@ -891,10 +961,10 @@ mod tests {
         let file_path = temp_dir.path().join("mock_file.txt");
 
         // Create a mock file to set attributes on
-        File::create(&file_path).unwrap();
+        let file = File::create(&file_path).unwrap();
 
         // Set the attributes
-        let result = set_file_attributes(&file_path, &record, attribute::ATTRIBUTE_TIMESTAMPS);
+        let result = restore_attributes(&file, &record, attribute::ATTRIBUTE_TIMESTAMPS);
         assert!(result.is_ok());
 
         // Verify the timestamps
@@ -925,11 +995,11 @@ mod tests {
         let file_path = temp_dir.path().join("mock_file.txt");
 
         // Create a mock file to set attributes on
-        File::create(&file_path).unwrap();
+        let file = File::create(&file_path).unwrap();
 
         // Set the attributes
-        let result = set_file_attributes(
-            &file_path,
+        let result = restore_attributes(
+            &file,
             &record,
             attribute::ATTRIBUTE_TIMESTAMPS | attribute::ATTRIBUTE_PERMISSIONS,
         );
@@ -1006,7 +1076,7 @@ mod tests {
         );
 
         let result =
-            extract_record_with_attr(&mut source, &record, &dest_path, attribute::ATTRIBUTE_NONE);
+            extract_record_to(&mut source, &record, &dest_path, attribute::ATTRIBUTE_NONE);
 
         assert!(result.is_ok());
         assert_eq!(
@@ -1016,9 +1086,8 @@ mod tests {
     }
 
     #[test]
-    fn test_validated_extraction_path_rejects_parent_dir_escape() {
-        let temp_dir = tempdir().unwrap();
-        let result = validated_extraction_path(temp_dir.path(), Path::new("../escape.txt"));
+    fn test_validated_relative_path_rejects_parent_dir_escape() {
+        let result = validated_relative_path(Path::new("../escape.txt"));
 
         assert!(
             matches!(result, Err(Error::InvalidExtractionPath(path)) if path == Path::new("../escape.txt"))
@@ -1026,11 +1095,10 @@ mod tests {
     }
 
     #[test]
-    fn test_validated_extraction_path_rejects_rooted_path() {
-        let temp_dir = tempdir().unwrap();
+    fn test_validated_relative_path_rejects_rooted_path() {
         let rooted = Path::new("/absolute.txt");
 
-        let result = validated_extraction_path(temp_dir.path(), rooted);
+        let result = validated_relative_path(rooted);
 
         assert!(matches!(result, Err(Error::InvalidExtractionPath(path)) if path == rooted));
     }
@@ -1077,6 +1145,144 @@ mod tests {
             .iter()
             .any(|entry| entry.record == Path::new("../escape.txt")
                 && matches!(entry.error, Error::InvalidExtractionPath(ref path) if path == &PathBuf::from("../escape.txt"))));
+    }
+
+    /// Build an archive of uncompressed records given as name, mode and data or symlink target.
+    fn build_archive(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        fn push_aligned(bytes: &mut Vec<u8>, name: &[u8]) {
+            bytes.extend_from_slice(name);
+            bytes.push(0);
+            bytes.resize(bytes.len().next_multiple_of(8), 0);
+        }
+
+        let mut bytes = read_bff_bytes("test.bff")[..72].to_vec();
+        for &(name, mode, payload) in entries {
+            let is_symlink = mode & 0xF000 == 0xA000;
+            let data = if is_symlink { &[][..] } else { payload };
+            let header = bff::RecordHeader {
+                unk01: 0x0b,
+                magic: 0xEA6B,
+                mode,
+                size: data.len() as u32,
+                compressed_size: data.len() as u32,
+                ..Default::default()
+            };
+            // SAFETY: RecordHeader is a packed plain-data struct.
+            bytes.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(
+                    (&raw const header).cast::<u8>(),
+                    std::mem::size_of::<bff::RecordHeader>(),
+                )
+            });
+            push_aligned(&mut bytes, name.as_bytes());
+            if is_symlink {
+                push_aligned(&mut bytes, payload);
+            }
+            bytes.extend_from_slice(&[0; std::mem::size_of::<RecordAcl>()]);
+            bytes.extend_from_slice(data);
+            bytes.resize(bytes.len().next_multiple_of(8), 0);
+        }
+        bytes
+    }
+
+    #[cfg(unix)]
+    fn extract_all(bytes: Vec<u8>, destination: &Path, attributes: u8) -> ExtractionReport {
+        Archive::scan(std::io::Cursor::new(bytes))
+            .unwrap()
+            .extract_when_best_effort_with_attr(destination, attributes, |_| true)
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_extract_rejects_record_path_through_archive_symlink() {
+        let temp_dir = tempdir().unwrap();
+        let outside = temp_dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let bytes = build_archive(&[
+            ("link", 0o120777, outside.as_os_str().as_encoded_bytes()),
+            ("link/pwned.txt", 0o100644, b"pwned"),
+        ]);
+
+        let report = extract_all(bytes, &temp_dir.path().join("out"), attribute::ATTRIBUTE_NONE);
+
+        assert!(!outside.join("pwned.txt").exists());
+        assert!(report.skipped_entries.iter().any(|entry| {
+            entry.record == Path::new("link/pwned.txt")
+                && matches!(entry.error, Error::InvalidExtractionPath(_))
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_extract_replaces_symlink_instead_of_writing_through_it() {
+        let temp_dir = tempdir().unwrap();
+        let target = temp_dir.path().join("target.txt");
+        fs::write(&target, "original").unwrap();
+        let out = temp_dir.path().join("out");
+        let bytes = build_archive(&[
+            ("entry", 0o120777, target.as_os_str().as_encoded_bytes()),
+            ("entry", 0o100644, b"replaced"),
+        ]);
+
+        let report = extract_all(bytes, &out, attribute::ATTRIBUTE_NONE);
+
+        assert!(report.skipped_entries.is_empty());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(fs::read_to_string(out.join("entry")).unwrap(), "replaced");
+        assert!(!fs::symlink_metadata(out.join("entry")).unwrap().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_extract_symlink_attributes_leave_link_target_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempdir().unwrap();
+        let target = temp_dir.path().join("target.txt");
+        fs::write(&target, "original").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::metadata(&target).unwrap();
+        let out = temp_dir.path().join("out");
+        let bytes = build_archive(&[
+            ("link", 0o120777, target.as_os_str().as_encoded_bytes()),
+            ("dangling", 0o120777, b"/nonexistent/target"),
+        ]);
+        let attributes = attribute::ATTRIBUTE_PERMISSIONS | attribute::ATTRIBUTE_TIMESTAMPS;
+
+        let first = extract_all(bytes.clone(), &out, attributes);
+        // Extracting again replaces the existing links.
+        let second = extract_all(bytes, &out, attributes);
+
+        assert!(first.skipped_entries.is_empty(), "{:?}", first.skipped_entries);
+        assert!(second.skipped_entries.is_empty(), "{:?}", second.skipped_entries);
+        let after = fs::metadata(&target).unwrap();
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_eq!(fs::read_link(out.join("dangling")).unwrap(), Path::new("/nonexistent/target"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_extract_keeps_root_attributes_and_restores_directory_attributes_last() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempdir().unwrap();
+        let out = temp_dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o1777)).unwrap();
+        let bytes = build_archive(&[
+            ("./", 0o040700, b""),
+            ("dir", 0o040555, b""),
+            ("dir/file.txt", 0o100644, b"content"),
+        ]);
+
+        let report = extract_all(bytes, &out, attribute::ATTRIBUTE_PERMISSIONS);
+        let dir_mode = fs::metadata(out.join("dir")).unwrap().mode() & 0o7777;
+        fs::set_permissions(out.join("dir"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(report.skipped_entries.is_empty(), "{:?}", report.skipped_entries);
+        assert_eq!(fs::metadata(&out).unwrap().mode() & 0o7777, 0o1777);
+        assert_eq!(dir_mode, 0o555);
+        assert_eq!(fs::read_to_string(out.join("dir/file.txt")).unwrap(), "content");
     }
 
     // -----------------------------------------------------------------------

@@ -20,7 +20,6 @@ chrono = { workspace = true }
 clap = { workspace = true }
 comfy-table = { workspace = true }
 file-mode = { workspace = true }
-normalize-path = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 users = { workspace = true }

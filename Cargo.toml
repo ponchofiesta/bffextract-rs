@@ -17,6 +17,5 @@ chrono = { version = "0.4.45", default-features = false, features = ["now"] }
 clap = { version = "4.6.1", features = ["derive"] }
 comfy-table = { version = "7.1.1", default-features = false }
 file-mode = "0.1.2"
-normalize-path = "0.2.1"
 users = { version = "0.11.0", default-features = false, features = ["cache"] }
 tempfile = "3.27.0"

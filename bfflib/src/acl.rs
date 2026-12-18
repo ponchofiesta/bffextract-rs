@@ -277,7 +277,10 @@ pub(crate) fn parse_acl_payload(buf: &[u8], num_entries: u32) -> (u16, u16, u16,
     let group_perm = u16::from_le_bytes([buf[4], buf[5]]);
     let everyone_perm = u16::from_le_bytes([buf[6], buf[7]]);
 
-    let ext_count = (num_entries as usize).saturating_sub(3);
+    // `num_entries` comes from the archive; only as many entries as the payload holds can be parsed.
+    let ext_count = (num_entries as usize)
+        .saturating_sub(3)
+        .min((buf.len() - 8) / 12);
     let mut entries = Vec::with_capacity(ext_count);
     let mut pos = 8usize;
 
@@ -315,7 +318,7 @@ pub(crate) fn parse_nfs4_acl_payload(buf: &[u8], num_entries: u32) -> Vec<Nfs4Ac
     const WHO_OWNER_OR_GROUP: u32 = 0xFFFF_FFFF;
     const WHO_EVERYONE: u32 = 0xFFFF_FFFE;
 
-    let mut entries = Vec::with_capacity(num_entries as usize);
+    let mut entries = Vec::with_capacity((num_entries as usize).min(buf.len() / ACE_SIZE));
 
     for index in 0..num_entries as usize {
         let offset = index * ACE_SIZE;
@@ -356,7 +359,7 @@ pub(crate) fn parse_nfs4_acl_payload(buf: &[u8], num_entries: u32) -> Vec<Nfs4Ac
 pub(crate) fn is_nfs4_acl_payload(buf: &[u8], num_entries: u32) -> bool {
     const ACE_SIZE: usize = 16;
 
-    num_entries > 0 && buf.len() == num_entries as usize * ACE_SIZE
+    num_entries > 0 && (num_entries as usize).checked_mul(ACE_SIZE) == Some(buf.len())
 }
 
 pub fn format_acl_text<F, G>(
@@ -575,5 +578,11 @@ mod tests {
     fn test_is_nfs4_acl_payload_requires_full_ace_array() {
         assert!(!is_nfs4_acl_payload(&[0u8; 32], 3));
         assert!(is_nfs4_acl_payload(&[0u8; 32], 2));
+    }
+
+    #[test]
+    fn test_parse_acl_payload_ignores_entry_count_beyond_payload() {
+        let (_owner, _group, _everyone, entries) = parse_acl_payload(&[0u8; 8], u32::MAX);
+        assert!(entries.is_empty());
     }
 }

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::{
     fs::File,
     io::{Read, Seek},
+    process::ExitCode,
 };
 #[cfg(unix)]
 use users::{Groups, Users, UsersCache};
@@ -255,14 +256,14 @@ fn print_content<R: Read + Seek, P: AsRef<Path>>(
     println!("{table}");
 }
 
-/// Extract all selected records
+/// Extract all selected records. Returns `false` if a record could not be extracted.
 fn extract_records<R, P, D>(
     archive: &mut Archive<R>,
     filter_list: &[P],
     destination: D,
     attributes: u8,
     verbose: bool,
-) -> Result<()>
+) -> Result<bool>
 where
     R: Read + Seek,
     P: AsRef<Path>,
@@ -277,23 +278,30 @@ where
             take
         })?;
 
-    for warning in report.warnings {
-        println!("{}: {}", warning.record.display(), warning.message);
+    for warning in &report.warnings {
+        eprintln!("{}: {}", warning.record.display(), warning.message);
     }
 
-    for skipped in report.skipped_entries {
-        println!("{}: {}", skipped.record.display(), skipped.error);
+    for skipped in &report.skipped_entries {
+        eprintln!("{}: {}", skipped.record.display(), skipped.error);
     }
 
-    Ok(())
+    Ok(report.skipped_entries.is_empty())
 }
 
-fn main() -> Result<()> {
-    let args = Args::parse();
-
+/// Run the command. Returns `false` if the archive is damaged or a record could not be extracted.
+fn run(args: Args) -> Result<bool> {
     let reader = File::open(&args.filename)?;
     let mut archive = Archive::scan(reader)?;
+    let damaged = archive.is_damaged();
+    if damaged {
+        eprintln!(
+            "{}: The archive is damaged or truncated. Records may be missing or incomplete.",
+            args.filename.display()
+        );
+    }
 
+    let mut success = !damaged;
     if args.list {
         print_content(&archive, &args.file_list, args.numeric);
         if args.acl {
@@ -302,7 +310,7 @@ fn main() -> Result<()> {
     } else if args.acl {
         print_acls(&archive, &args.file_list, args.numeric);
     } else {
-        extract_records(
+        success &= extract_records(
             &mut archive,
             &args.file_list,
             args.chdir,
@@ -311,7 +319,18 @@ fn main() -> Result<()> {
         )?;
     }
 
-    Ok(())
+    Ok(success)
+}
+
+fn main() -> ExitCode {
+    match run(Args::parse()) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("bffextract: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

@@ -45,6 +45,18 @@ Options:
   -V, --version                  Print version
 ```
 
+## Extraction behavior
+
+- Record paths that leave the target directory or pass through a symbolic link
+  are rejected. An existing file or symlink at a record's destination is
+  replaced, never written through.
+- Attributes of a symbolic link are never applied to its target. Only the owner
+  of a link is restored (`-A o`); its mode and timestamps are left as created.
+- Directory attributes are restored after all files are extracted. The target
+  directory (`-C`) itself keeps its attributes.
+- `bffextract` exits with status 1 if the archive is damaged or truncated, or a
+  record could not be extracted. Errors are printed to stderr.
+
 ## Limitations
 
 - Symlinks are unsupported on Windows. Character devices, block devices,

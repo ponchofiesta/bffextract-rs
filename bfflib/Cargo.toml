@@ -13,7 +13,6 @@ categories = ["compression"]
 [dependencies]
 chrono = { workspace = true }
 file-mode = { workspace = true }
-normalize-path = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

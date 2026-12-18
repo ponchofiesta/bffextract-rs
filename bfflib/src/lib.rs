@@ -40,6 +40,5 @@ pub mod bff;
 pub mod error;
 mod extract;
 pub mod huffman;
-pub mod util;
 
 pub use error::{Error, Result};

@@ -1,5 +1,5 @@
 use crate::Result;
-use std::io::Read;
+use std::{io::Read, path::PathBuf};
 
 /// All BFF files should contain this magic number.
 pub const FILE_MAGIC: u32 = 0xea6b0009; //0x09006BEA;
@@ -218,47 +218,58 @@ impl Default for RecordHeader {
     }
 }
 
-/// Read a NULL terminated string that is padded to a multiple of 8 bytes.
-pub(crate) fn read_aligned_string<R: ?Sized + Read>(reader: &mut R) -> Result<String> {
+/// Read a NULL terminated name that is padded to a multiple of 8 bytes.
+///
+/// The name ends at the first newline, tab, vertical tab or delete marker. On Unix, its bytes are kept as they are.
+pub(crate) fn read_aligned_path<R: ?Sized + Read>(reader: &mut R) -> Result<PathBuf> {
     let mut result: Vec<u8> = vec![];
     loop {
         let mut chunk = [0; 8];
         reader.read_exact(&mut chunk)?;
         if let Some(end) = chunk.iter().position(|&c| c == 0) {
             result.extend_from_slice(&chunk[..end]);
-            return Ok(first_segment(&String::from_utf8_lossy(&result)));
+            break;
         }
         result.extend_from_slice(&chunk);
     }
+    if let Some(end) = result
+        .iter()
+        .position(|c| matches!(c, b'\n' | b'\t' | b'\x0B' | b'\x7F'))
+    {
+        result.truncate(end);
+    }
+    Ok(path_from_bytes(result))
 }
 
-/// Get the first segment of a string until a newline, tab, or vertical tab.
-fn first_segment(text: &str) -> String {
-    if let Some(index) = text.find(['\n', '\t', '\x0B', '\x7F']) {
-        text[..index].to_string()
-    } else {
-        text.to_string()
-    }
+#[cfg(unix)]
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    OsString::from_vec(bytes).into()
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    String::from_utf8_lossy(&bytes).into_owned().into()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::{io::Cursor, path::Path};
 
     use super::*;
 
     #[test]
     fn read_aligned_string_default() {
         let mut reader = Cursor::new([97, 98, 99, 0, 1, 2, 3, 4]);
-        let result = read_aligned_string(&mut reader).expect("Could not read aligned string.");
-        assert_eq!(result, "abc");
+        let result = read_aligned_path(&mut reader).expect("Could not read aligned string.");
+        assert_eq!(result, Path::new("abc"));
     }
 
     #[test]
     fn read_aligned_string_double() {
         let mut reader = Cursor::new([97, 98, 99, 0, 1, 2, 3, 4, 97, 98, 99, 0, 1, 2, 3, 4]);
-        let result = read_aligned_string(&mut reader).expect("Could not read aligned string.");
-        assert_eq!(result, "abc");
+        let result = read_aligned_path(&mut reader).expect("Could not read aligned string.");
+        assert_eq!(result, Path::new("abc"));
     }
 
     #[test]
@@ -266,14 +277,14 @@ mod tests {
         let mut reader = Cursor::new([
             97, 98, 99, 100, 101, 102, 103, 104, 97, 98, 99, 0, 1, 2, 3, 4,
         ]);
-        let result = read_aligned_string(&mut reader).expect("Could not read aligned string.");
-        assert_eq!(result, "abcdefghabc");
+        let result = read_aligned_path(&mut reader).expect("Could not read aligned string.");
+        assert_eq!(result, Path::new("abcdefghabc"));
     }
 
     #[test]
     fn read_aligned_string_no_null() {
         let mut reader = Cursor::new([97, 98, 99, 1, 1, 2, 3, 4]);
-        let result = read_aligned_string(&mut reader);
+        let result = read_aligned_path(&mut reader);
         assert!(
             matches!(result, Err(crate::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
         );
@@ -282,14 +293,14 @@ mod tests {
     #[test]
     fn read_aligned_string_stops_at_delete_marker() {
         let mut reader = Cursor::new([97, 99, 108, 47, 127, 127, 0, 0]);
-        let result = read_aligned_string(&mut reader).expect("Could not read aligned string.");
-        assert_eq!(result, "acl/");
+        let result = read_aligned_path(&mut reader).expect("Could not read aligned string.");
+        assert_eq!(result, Path::new("acl/"));
     }
 
     #[test]
     fn read_aligned_string_no_8byte() {
         let mut reader = Cursor::new([97, 98, 99, 0, 1, 2, 3]);
-        let result = read_aligned_string(&mut reader);
+        let result = read_aligned_path(&mut reader);
         assert!(
             matches!(result, Err(crate::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
         );
@@ -309,8 +320,19 @@ mod tests {
             b"abcdefghabc\0\x01\x02\x03\x04next\0\0\0\0".to_vec(),
         ));
 
-        assert_eq!(read_aligned_string(&mut reader).unwrap(), "abcdefghabc");
-        assert_eq!(read_aligned_string(&mut reader).unwrap(), "next");
+        assert_eq!(read_aligned_path(&mut reader).unwrap(), Path::new("abcdefghabc"));
+        assert_eq!(read_aligned_path(&mut reader).unwrap(), Path::new("next"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_aligned_path_keeps_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut reader = Cursor::new(b"caf\xe9\0\0\0\0".to_vec());
+
+        let result = read_aligned_path(&mut reader).unwrap();
+
+        assert_eq!(result.as_os_str().as_bytes(), b"caf\xe9");
     }
 
     #[test]
