@@ -1,6 +1,6 @@
 use std::{
     fs::{File, FileTimes, OpenOptions},
-    io::{self, copy, BufWriter, Read, Seek, SeekFrom, Take},
+    io::{self, copy, BufRead, BufWriter, Read, Seek, SeekFrom, Take, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -67,7 +67,7 @@ impl<R> ArchiveSource<R> {
     }
 }
 
-impl<R: Read + Seek> ArchiveSource<R> {
+impl<R: BufRead + Seek> ArchiveSource<R> {
     pub(crate) fn open<'a>(&'a mut self, record: &Record) -> Result<Option<RecordReader<'a>>> {
         open_record_reader(&mut self.reader, record, false)
     }
@@ -85,26 +85,37 @@ impl<R: Read + Seek> ArchiveSource<R> {
             return Ok(None);
         }
 
-        self.reader
-            .seek(SeekFrom::Start(record.file_position() as u64))?;
-        let mut take = (&mut self.reader as &mut dyn Read).take(record.compressed_size() as u64);
-        let mut buf = Vec::with_capacity(record.compressed_size() as usize);
-        take.read_to_end(&mut buf)?;
+        self.reader.seek(SeekFrom::Start(record.file_position()))?;
+        let mut buf = Vec::new();
+        (&mut self.reader).take(record.data_size()).read_to_end(&mut buf)?;
 
         Ok(String::from_utf8(buf).ok())
     }
 }
 
 /// A reader to handle different file types
+///
+/// Reading fails with [io::ErrorKind::UnexpectedEof] if the archive ends before the record data.
 pub enum RecordReader<'a> {
-    Raw(Take<&'a mut dyn Read>),
-    Huffman(HuffmanDecoder<Take<&'a mut dyn Read>>),
+    Raw(Take<&'a mut dyn BufRead>),
+    Huffman(HuffmanDecoder<Take<&'a mut dyn BufRead>>),
 }
 
 impl<'a> Read for RecordReader<'a> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            RecordReader::Raw(reader) => reader.read(buf),
+            RecordReader::Raw(reader) => {
+                let read = reader.read(buf)?;
+                if read == 0 && !buf.is_empty() && reader.limit() > 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        Error::TruncatedData {
+                            missing: reader.limit(),
+                        },
+                    ));
+                }
+                Ok(read)
+            }
             RecordReader::Huffman(reader) => reader.read(buf),
         }
     }
@@ -112,12 +123,14 @@ impl<'a> Read for RecordReader<'a> {
 
 /// Extract a single file to destination folder.
 pub(crate) fn extract_file<R: Read, D: AsRef<Path>>(reader: &mut R, destination: D) -> Result<()> {
-    let writer = File::create(destination)?;
-    let mut writer = BufWriter::new(writer);
-    copy(reader, &mut writer).map(|_| ()).map_err(Into::into)
+    let mut writer = BufWriter::new(File::create(destination)?);
+    copy(reader, &mut writer)?;
+    // Dropping a BufWriter discards flush errors.
+    writer.flush()?;
+    Ok(())
 }
 
-pub(crate) fn extract_record_with_attr<R: Read + Seek, D: AsRef<Path>>(
+pub(crate) fn extract_record_with_attr<R: BufRead + Seek, D: AsRef<Path>>(
     source: &mut ArchiveSource<R>,
     record: &Record,
     destination: D,
@@ -150,7 +163,7 @@ pub(crate) fn extract_record_with_attr<R: Read + Seek, D: AsRef<Path>>(
     Ok(())
 }
 
-pub(crate) fn extract_record_best_effort_with_attr<R: Read + Seek, D: AsRef<Path>>(
+pub(crate) fn extract_record_best_effort_with_attr<R: BufRead + Seek, D: AsRef<Path>>(
     source: &mut ArchiveSource<R>,
     record: &Record,
     destination: D,
@@ -198,17 +211,17 @@ fn is_unsupported_filetype(filetype: FileType) -> bool {
     unsup
 }
 
-fn open_record_reader<'a, R: Read + Seek>(
+fn open_record_reader<'a, R: BufRead + Seek>(
     reader: &'a mut R,
     record: &Record,
     raw: bool,
 ) -> Result<Option<RecordReader<'a>>> {
     match record.mode().file_type() {
         Some(file_type) if file_type.is_regular_file() => {
-            reader.seek(SeekFrom::Start(record.file_position() as u64))?;
-            let take = (reader as &mut dyn Read).take(record.compressed_size() as u64);
-            let record_reader = if record.magic() == HUFFMAN_MAGIC && !raw {
-                RecordReader::Huffman(HuffmanDecoder::new(take)?)
+            reader.seek(SeekFrom::Start(record.file_position()))?;
+            let take = (reader as &mut dyn BufRead).take(record.data_size());
+            let record_reader = if record.magic() == HUFFMAN_MAGIC && record.size() > 0 && !raw {
+                RecordReader::Huffman(HuffmanDecoder::new(take, record.size() as u64)?)
             } else {
                 RecordReader::Raw(take)
             };

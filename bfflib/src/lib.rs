@@ -11,15 +11,13 @@
 //! Open an archive file:
 //!
 //! ```rust
-//! use std::{fs::File, io::BufReader};
+//! use std::fs::File;
 //! use bfflib::{attribute, archive::Archive, Result};
 //!
 //! fn example() -> Result<()> {
 //!     // Open BFF file
 //!     let file = File::open("file.bff")?;
-//!     // Use BufReader for better performance
-//!     let reader = BufReader::new(file);
-//!     let mut archive = Archive::new(reader)?;
+//!     let mut archive = Archive::new(file)?;
 //!
 //!     // Print filenames of all records in the archive
 //!     archive.records().iter()

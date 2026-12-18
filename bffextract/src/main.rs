@@ -10,11 +10,10 @@
 
 use bfflib::archive::{Archive, Record};
 use bfflib::attribute;
-use bfflib::{Error, Result};
+use bfflib::Result;
 use clap::Parser;
 use comfy_table::{presets, CellAlignment, Row, Table};
 use core::result::Result as StdResult;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::{
     fs::File,
@@ -293,10 +292,6 @@ fn main() -> Result<()> {
     let args = Args::parse();
 
     let reader = File::open(&args.filename)?;
-    if reader.metadata().unwrap().len() > 0xffffffff {
-        return Err(Error::FileToBig);
-    }
-    let reader = BufReader::new(reader);
     let mut archive = Archive::scan(reader)?;
 
     if args.list {
@@ -324,10 +319,10 @@ mod tests {
     use super::*;
     use std::fs::File;
 
-    fn open_bff_file(filename: &str) -> BufReader<File> {
+    fn open_bff_file(filename: &str) -> File {
         let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         path.push("../resources/test");
-        BufReader::new(File::open(path.join(filename)).unwrap())
+        File::open(path.join(filename)).unwrap()
     }
 
     #[test]

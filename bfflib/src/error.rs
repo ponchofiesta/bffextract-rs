@@ -25,8 +25,10 @@ pub enum Error {
     InvalidLevelIndex,
     /// The decoding table of the record is invalid.
     InvalidTreelevel,
-    /// File size is bigger than 4 GiB. Actually the lib doesn't support larger files.
-    FileToBig,
+    /// The archive ends inside a record.
+    TruncatedArchive,
+    /// The record data ends before the record size was reached. Provides the missing byte count.
+    TruncatedData { missing: u64 },
     /// A filename was not found in archive
     FileNotFound,
     /// A record path would escape the requested extraction root.
@@ -60,7 +62,11 @@ impl Display for Error {
             EmptyFilename => {
                 write!(f, "Record having an empty filename will be skipped.")
             }
-            FileToBig => write!(f, "The file size is to big. Has to be max 4 GiB."),
+            TruncatedArchive => write!(f, "Invalid file format: The archive ends inside a record."),
+            TruncatedData { missing } => write!(
+                f,
+                "Invalid file format: Record data ends {missing} bytes before the record size."
+            ),
             InvalidFileMagic(magic) => write!(
                 f,
                 "Invalid file format: File has an invalid magic number '{magic}'."
@@ -110,7 +116,12 @@ impl Display for Error {
 }
 
 impl From<std::io::Error> for Error {
+    /// Unwraps errors of this crate that were passed through an `std::io::Error`, e.g. by a [std::io::Read]
+    /// implementation.
     fn from(value: std::io::Error) -> Self {
-        Error::IoError(value)
+        match value.downcast::<Error>() {
+            Ok(error) => error,
+            Err(value) => Error::IoError(value),
+        }
     }
 }

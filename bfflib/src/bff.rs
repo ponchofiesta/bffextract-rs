@@ -181,6 +181,16 @@ impl RecordHeader {
     pub fn archive_metadata_word_2(&self) -> u32 {
         self.unk2_c
     }
+
+    /// Returns the number of payload bytes stored after the record header. Records with a size of 0 store no
+    /// payload.
+    pub(crate) fn data_size(&self) -> u64 {
+        if self.size > 0 {
+            self.compressed_size as u64
+        } else {
+            0
+        }
+    }
 }
 
 impl Default for RecordHeader {
@@ -208,23 +218,17 @@ impl Default for RecordHeader {
     }
 }
 
-/// Read string from stream until NULL.
+/// Read a NULL terminated string that is padded to a multiple of 8 bytes.
 pub(crate) fn read_aligned_string<R: ?Sized + Read>(reader: &mut R) -> Result<String> {
     let mut result: Vec<u8> = vec![];
     loop {
-        let mut data = [0; 8];
-        let len = reader.read(&mut data)?;
-        if len == 0 {
-            let s = String::from_utf8_lossy(&result);
-            return Ok(first_segment(&s));
+        let mut chunk = [0; 8];
+        reader.read_exact(&mut chunk)?;
+        if let Some(end) = chunk.iter().position(|&c| c == 0) {
+            result.extend_from_slice(&chunk[..end]);
+            return Ok(first_segment(&String::from_utf8_lossy(&result)));
         }
-        for c in data {
-            if c == 0 {
-                let s = String::from_utf8_lossy(&result);
-                return Ok(first_segment(&s));
-            }
-            result.push(c);
-        }
+        result.extend_from_slice(&chunk);
     }
 }
 
@@ -269,8 +273,10 @@ mod tests {
     #[test]
     fn read_aligned_string_no_null() {
         let mut reader = Cursor::new([97, 98, 99, 1, 1, 2, 3, 4]);
-        let result = read_aligned_string(&mut reader).expect("Could not read aligned string.");
-        assert_eq!(result, "abc\u{1}\u{1}\u{2}\u{3}\u{4}");
+        let result = read_aligned_string(&mut reader);
+        assert!(
+            matches!(result, Err(crate::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+        );
     }
 
     #[test]
@@ -282,9 +288,29 @@ mod tests {
 
     #[test]
     fn read_aligned_string_no_8byte() {
-        let mut reader = Cursor::new([97, 98, 99, 1, 1, 2, 3]);
-        let result = read_aligned_string(&mut reader).expect("Could not read aligned string.");
-        assert_eq!(result, "abc\u{1}\u{1}\u{2}\u{3}");
+        let mut reader = Cursor::new([97, 98, 99, 0, 1, 2, 3]);
+        let result = read_aligned_string(&mut reader);
+        assert!(
+            matches!(result, Err(crate::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+        );
+    }
+
+    #[test]
+    fn read_aligned_string_handles_short_reads() {
+        /// Returns at most 3 bytes per read.
+        struct ShortReads(Cursor<Vec<u8>>);
+        impl Read for ShortReads {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let len = buf.len().min(3);
+                self.0.read(&mut buf[..len])
+            }
+        }
+        let mut reader = ShortReads(Cursor::new(
+            b"abcdefghabc\0\x01\x02\x03\x04next\0\0\0\0".to_vec(),
+        ));
+
+        assert_eq!(read_aligned_string(&mut reader).unwrap(), "abcdefghabc");
+        assert_eq!(read_aligned_string(&mut reader).unwrap(), "next");
     }
 
     #[test]

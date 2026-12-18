@@ -1,7 +1,7 @@
 //! Reading an BFF archive
 
 use std::{
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
 };
 
@@ -65,117 +65,178 @@ fn read_file_header<R: Read>(reader: &mut R) -> Result<FileHeader> {
     Ok(file_header)
 }
 
-fn align_reader_to_eight<R: Seek>(reader: &mut R) -> Result<()> {
-    let position = reader.stream_position()?;
-    let aligned = (position + 7) & !7;
-    if aligned > position {
-        reader.seek(SeekFrom::Start(aligned))?;
-    }
-    Ok(())
-}
-
 fn is_offset_record(record_header: &RecordHeader) -> bool {
     record_header.format_marker() == 0x07
 }
 
-/// Read the next [Record] from the reader.
-fn read_next_record<R: Read + Seek>(reader: &mut R) -> Result<Option<Record>> {
-    let mut header_bytes = [0u8; std::mem::size_of::<RecordHeader>()];
-    reader.read_exact(&mut header_bytes)?;
-    let record_header: RecordHeader =
-        unsafe { std::ptr::read_unaligned(header_bytes.as_ptr().cast()) };
-    if !matches!(record_header.format_marker(), 0x0b | 0x07) {
-        return Err(Error::InvalidRecord);
-    }
-    let magic = record_header.magic;
-    if !HEADER_MAGICS.contains(&magic) {
-        return Err(Error::InvalidRecordMagic(record_header.magic));
-    }
-    let filename = read_aligned_string(reader)?;
+/// Sequential reader over the records of an archive.
+///
+/// Tracks the stream position itself, so skipping payloads needs no position queries and stays within the
+/// buffer of a buffered reader where possible.
+struct RecordScanner<'a, R> {
+    reader: &'a mut R,
+    mode: RecordScanMode,
+    pos: u64,
+    end: u64,
+}
 
-    // Record is a symlink and we need to read the symlink target too
-    let mut symlink = None;
-    if record_header.mode & 0xF000 == 0xA000 {
-        symlink = Some(read_aligned_string(reader)?);
+impl<'a, R: Read + Seek> RecordScanner<'a, R> {
+    /// Start scanning at the current position of `reader`.
+    fn new(reader: &'a mut R, mode: RecordScanMode) -> Result<Self> {
+        let pos = reader.stream_position()?;
+        let end = reader.seek(SeekFrom::End(0))?;
+        reader.seek(SeekFrom::Start(pos))?;
+        Ok(Self {
+            reader,
+            mode,
+            pos,
+            end,
+        })
     }
 
-    let mut trailer_bytes = [0u8; std::mem::size_of::<RecordAcl>()];
-    reader.read_exact(&mut trailer_bytes)?;
-    let record_trailer: RecordAcl =
-        unsafe { std::ptr::read_unaligned(trailer_bytes.as_ptr().cast()) };
+    fn skip(&mut self, len: u64) -> Result<()> {
+        if len > 0 {
+            let offset = i64::try_from(len).map_err(|_| Error::TruncatedArchive)?;
+            self.reader.seek_relative(offset)?;
+            self.pos += len;
+        }
+        Ok(())
+    }
 
-    // The ACL payload is partially embedded inside the trailer struct itself:
-    // `acl_payload_bytes` holds the first TRAILER_INLINE_ACL_BYTES (24) bytes.
-    // When acl_len > 24, the remaining bytes follow immediately in the stream.
-    // This payload must be fully consumed before capturing `stream_position` so
-    // that `file_position` points at the actual compressed file data.
-    let acl_payload: Option<Vec<u8>> =
-        if record_header.mode & S_IXACL > 0 && record_trailer.acl_len > 0 {
-            let acl_len = record_trailer.acl_len as usize;
-            let inline = &record_trailer.acl_payload_bytes[..acl_len.min(TRAILER_INLINE_ACL_BYTES)];
-            let mut payload = inline.to_vec();
-            if acl_len > TRAILER_INLINE_ACL_BYTES {
-                let extra = acl_len - TRAILER_INLINE_ACL_BYTES;
-                let mut buf = vec![0u8; extra];
-                reader.read_exact(&mut buf)?;
-                payload.extend_from_slice(&buf);
+    /// Continue scanning at the 8-byte boundary following `record_start`.
+    fn resync(&mut self, record_start: u64) -> Result<()> {
+        let target = record_start + 8;
+        self.reader
+            .seek_relative(target as i64 - self.pos as i64)?;
+        self.pos = target;
+        Ok(())
+    }
+
+    /// Fill `buf` as far as the stream allows. Returns the number of bytes read.
+    fn read_up_to(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
             }
+        }
+        Ok(filled)
+    }
+
+    /// Read the next [Record]. Returns `None` at the end of the archive.
+    fn next_record(&mut self) -> Result<Option<Record>> {
+        let mut header_bytes = [0u8; std::mem::size_of::<RecordHeader>()];
+        match self.read_up_to(&mut header_bytes)? {
+            0 => return Ok(None),
+            read if read < header_bytes.len() => return Err(Error::TruncatedArchive),
+            _ => {}
+        }
+        let record_header: RecordHeader =
+            unsafe { std::ptr::read_unaligned(header_bytes.as_ptr().cast()) };
+        if !matches!(record_header.format_marker(), 0x0b | 0x07) {
+            return Err(Error::InvalidRecord);
+        }
+        let magic = record_header.magic;
+        if !HEADER_MAGICS.contains(&magic) {
+            return Err(Error::InvalidRecordMagic(magic));
+        }
+
+        self.read_record_body(record_header).map_err(|e| match e {
+            Error::IoError(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                Error::TruncatedArchive
+            }
+            e => e,
+        })
+    }
+
+    fn read_record_body(&mut self, record_header: RecordHeader) -> Result<Option<Record>> {
+        let filename = read_aligned_string(self)?;
+
+        // Record is a symlink and we need to read the symlink target too
+        let mut symlink = None;
+        if record_header.mode & 0xF000 == 0xA000 {
+            symlink = Some(read_aligned_string(self)?);
+        }
+
+        let mut trailer_bytes = [0u8; std::mem::size_of::<RecordAcl>()];
+        self.read_exact(&mut trailer_bytes)?;
+        let record_trailer: RecordAcl =
+            unsafe { std::ptr::read_unaligned(trailer_bytes.as_ptr().cast()) };
+
+        // The ACL payload is partially embedded inside the trailer struct itself:
+        // `acl_payload_bytes` holds the first TRAILER_INLINE_ACL_BYTES (24) bytes.
+        // When acl_len > 24, the remaining bytes follow immediately in the stream,
+        // padded to a multiple of 16 bytes.
+        let acl_payload = if record_header.mode & S_IXACL > 0 && record_trailer.acl_len > 0 {
+            let acl_len = record_trailer.acl_len as usize;
+            let mut payload =
+                record_trailer.acl_payload_bytes[..acl_len.min(TRAILER_INLINE_ACL_BYTES)].to_vec();
+            if acl_len > TRAILER_INLINE_ACL_BYTES {
+                if (acl_len - TRAILER_INLINE_ACL_BYTES) as u64 > self.end.saturating_sub(self.pos) {
+                    return Err(Error::TruncatedArchive);
+                }
+                payload.resize(acl_len, 0);
+                self.read_exact(&mut payload[TRAILER_INLINE_ACL_BYTES..])?;
+            }
+            self.skip((acl_len.next_multiple_of(16) - acl_len) as u64)?;
             Some(payload)
         } else {
             None
         };
 
-    if record_header.mode & S_IXACL > 0 && record_trailer.acl_len > 0 {
-        let acl_len = record_trailer.acl_len as usize;
-        let padded_acl_len = (acl_len + 15) & !15;
-        let acl_padding = padded_acl_len.saturating_sub(acl_len);
-        if acl_padding > 0 {
-            reader.seek(SeekFrom::Current(acl_padding as i64))?;
+        // Variable-length ACL payloads are padded to the next 8-byte boundary
+        // before the file data or next record begins.
+        self.skip(self.pos.next_multiple_of(8) - self.pos)?;
+
+        let position = self.pos;
+        let data_size = record_header.data_size();
+        if matches!(self.mode, RecordScanMode::Strict) && position + data_size > self.end {
+            return Err(Error::TruncatedArchive);
         }
+        self.skip(data_size.next_multiple_of(8))?;
+
+        if is_offset_record(&record_header) {
+            return Ok(None);
+        }
+
+        Ok(Some(Record::new(
+            record_header,
+            record_trailer,
+            acl_payload,
+            PathBuf::from(filename),
+            symlink.map(PathBuf::from),
+            position,
+        )))
     }
-
-    // Variable-length ACL payloads are padded to the next 8-byte boundary
-    // before the file data or next record begins.
-    align_reader_to_eight(reader)?;
-
-    let position = reader.stream_position()?;
-    if record_header.size > 0 {
-        reader.seek(SeekFrom::Current(record_header.compressed_size as i64))?;
-    }
-    let aligned_up = (record_header.compressed_size + 7) & !7;
-    reader.seek(SeekFrom::Current(
-        (aligned_up - record_header.compressed_size) as i64,
-    ))?;
-
-    let record = Record::new(
-        record_header,
-        record_trailer,
-        acl_payload,
-        PathBuf::from(filename),
-        symlink.map(PathBuf::from),
-        position as u32,
-    );
-
-    if is_offset_record(record.header()) {
-        return Ok(None);
-    }
-
-    Ok(Some(record))
 }
 
-/// Read all [Record]s from the reader.
+impl<R: Read> Read for RecordScanner<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.reader.read(buf)?;
+        self.pos += read as u64;
+        Ok(read)
+    }
+}
+
+/// Read all [Record]s from the current position of the reader.
 fn read_records<R: Read + Seek>(reader: &mut R, mode: RecordScanMode) -> Result<Vec<Record>> {
+    let mut scanner = RecordScanner::new(reader, mode)?;
     let mut records = vec![];
     loop {
-        match read_next_record(reader) {
+        let record_start = scanner.pos;
+        match scanner.next_record() {
             Ok(Some(record)) => records.push(record),
             Ok(None) => break,
-            Err(e) => match e {
-                // Hopefully not unexpected EOF
-                Error::IoError(io_e) if io_e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Error::InvalidRecord if matches!(mode, RecordScanMode::BestEffort) => {}
-                Error::InvalidRecordMagic(_) if matches!(mode, RecordScanMode::BestEffort) => {}
-                _ => return Err(e),
+            Err(e) => match (mode, e) {
+                (RecordScanMode::BestEffort, Error::TruncatedArchive) => break,
+                (
+                    RecordScanMode::BestEffort,
+                    Error::InvalidRecord | Error::InvalidRecordMagic(_),
+                ) => scanner.resync(record_start)?,
+                (_, e) => return Err(e),
             },
         }
     }
@@ -221,8 +282,10 @@ fn validated_extraction_path<P: AsRef<Path>, Q: AsRef<Path>>(
 }
 
 /// A BFF archive
+///
+/// Reads are buffered internally; the reader needs no extra buffering.
 pub struct Archive<R> {
-    source: ArchiveSource<R>,
+    source: ArchiveSource<BufReader<R>>,
     header: FileHeader,
     records_start_pos: u64,
     records: Vec<Record>,
@@ -244,7 +307,8 @@ impl<R: Read + Seek> Archive<R> {
         Self::from_reader_with_mode(reader, RecordScanMode::BestEffort)
     }
 
-    fn from_reader_with_mode(mut reader: R, mode: RecordScanMode) -> Result<Self> {
+    fn from_reader_with_mode(reader: R, mode: RecordScanMode) -> Result<Self> {
+        let mut reader = BufReader::new(reader);
         let header = read_file_header(&mut reader)?;
         let records_start_pos = reader.stream_position()?;
         let mut records = read_records(&mut reader, mode)?;
@@ -464,7 +528,7 @@ pub struct Record {
 struct RecordRaw {
     header: RecordHeader,
     record_acl: RecordAcl,
-    file_position: u32,
+    file_position: u64,
 }
 
 impl Record {
@@ -474,7 +538,7 @@ impl Record {
         acl_payload: Option<Vec<u8>>,
         filename: PathBuf,
         symlink: Option<PathBuf>,
-        file_position: u32,
+        file_position: u64,
     ) -> Self {
         let acl = build_acl_data(header.mode, &record_acl, acl_payload);
         Self {
@@ -523,8 +587,12 @@ impl Record {
     pub fn adate(&self) -> &NaiveDateTime {
         &self.adate
     }
-    pub fn file_position(&self) -> u32 {
+    pub fn file_position(&self) -> u64 {
         self.raw.file_position
+    }
+    /// Returns the number of payload bytes stored in the archive.
+    pub(crate) fn data_size(&self) -> u64 {
+        self.raw.header.data_size()
     }
     pub fn magic(&self) -> u16 {
         self.raw.header.magic
@@ -565,7 +633,7 @@ where
     record.format_acl(resolve_uid, resolve_gid)
 }
 
-fn attach_nfs4_acl_texts<R: Read + Seek>(reader: &mut R, records: &mut [Record]) -> Result<()> {
+fn attach_nfs4_acl_texts<R: BufRead + Seek>(reader: &mut R, records: &mut [Record]) -> Result<()> {
     let mut source = ArchiveSource::new(reader);
     let mut pending_nfs4 = Vec::new();
 
@@ -668,7 +736,9 @@ mod tests {
         let mut file = open_bff_file("test.bff").unwrap();
         file.seek(SeekFrom::Start(72)).unwrap();
 
-        let result = read_next_record(&mut file);
+        let result = RecordScanner::new(&mut file, RecordScanMode::Strict)
+            .unwrap()
+            .next_record();
 
         assert!(result.is_ok());
         let record = result.unwrap().unwrap();
@@ -681,7 +751,9 @@ mod tests {
         let mut file = open_bff_file("test.bff").unwrap();
         file.seek(SeekFrom::Start(584)).unwrap();
 
-        let result = read_next_record(&mut file);
+        let result = RecordScanner::new(&mut file, RecordScanMode::Strict)
+            .unwrap()
+            .next_record();
 
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
@@ -717,7 +789,7 @@ mod tests {
 
     #[test]
     fn test_extract_file() {
-        let mut file = open_bff_file("test.bff").unwrap();
+        let mut file = BufReader::new(open_bff_file("test.bff").unwrap());
         file.seek(SeekFrom::Start(72)).unwrap();
 
         let temp_dir = tempdir().unwrap();
@@ -736,7 +808,7 @@ mod tests {
 
     #[test]
     fn test_make_record_reader_unsupported_filetype() {
-        let mut file = open_bff_file("test.bff").unwrap();
+        let mut file = BufReader::new(open_bff_file("test.bff").unwrap());
         file.seek(SeekFrom::Start(72)).unwrap();
 
         let records = read_records(&mut file, RecordScanMode::BestEffort).unwrap();
@@ -745,6 +817,59 @@ mod tests {
         let result = source.open(&records[0]);
 
         assert!(result.is_err());
+    }
+
+    fn read_bff_bytes(filename: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        open_bff_file(filename)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn test_scan_resyncs_after_corrupt_record() {
+        let mut bytes = read_bff_bytes("test.bff");
+        // Break the format marker of the first record header.
+        bytes[73] = 0;
+
+        let strict = Archive::new(std::io::Cursor::new(bytes.clone()));
+        let scanned = Archive::scan(std::io::Cursor::new(bytes)).unwrap();
+
+        assert!(matches!(strict, Err(Error::InvalidRecord)));
+        let names: Vec<_> = scanned
+            .records()
+            .iter()
+            .map(|record| record.filename().to_path_buf())
+            .collect();
+        assert_eq!(names.len(), 3);
+        assert!(names.contains(&PathBuf::from("backup/file.txt")));
+    }
+
+    #[test]
+    fn test_truncated_record_data_is_reported() {
+        let bytes = read_bff_bytes("test.bff");
+        let record = Archive::scan(std::io::Cursor::new(bytes.clone()))
+            .unwrap()
+            .record_by_filename("backup/file.txt")
+            .unwrap()
+            .clone();
+        let truncated = bytes[..record.file_position() as usize + 2].to_vec();
+
+        let strict = Archive::new(std::io::Cursor::new(truncated.clone()));
+        let mut scanned = Archive::scan(std::io::Cursor::new(truncated)).unwrap();
+        let temp_dir = tempdir().unwrap();
+        let result = scanned.extract_file_by_name_with_attr(
+            "backup/file.txt",
+            temp_dir.path().join("out.txt"),
+            attribute::ATTRIBUTE_NONE,
+        );
+
+        assert!(matches!(strict, Err(Error::TruncatedArchive)));
+        assert!(
+            matches!(result, Err(Error::TruncatedData { missing }) if missing == record.size() as u64 - 2)
+        );
     }
 
     #[test]
